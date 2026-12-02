@@ -911,7 +911,7 @@ with tab_ai:
             delta=f"{remain_budget:,}원 여유" if remain_budget >= 0 else f"{abs(remain_budget):,}원 예산 초과",
             delta_color="normal" if remain_budget >= 0 else "inverse"
         )
-        m5.metric("🚆 총 이동시간 (예산 외)", f"{total_travel_mins}분 (약 {total_travel_mins/60:.1f}시간)")
+        m5.metric("🚆 총 이동시간 ", f"{total_travel_mins}분 (약 {total_travel_mins/60:.1f}시간)")
 
         if remain_budget < 0:
             st.warning(f"💸 **예산 초과 안내:** 직접 추가하신 일정으로 인해 설정 예산({total_budget:,}원)보다 **{abs(remain_budget):,}원**이 더 필요합니다.")
