@@ -3,7 +3,7 @@ import pandas as pd
 import re
 
 # ---------------------------------------------------------
-# 0. 페이지 설정 및 세션 상태 안전 초기화 (AttributeError 원천 차단)
+# 0. 페이지 설정 및 세션 상태 안전 초기화
 # ---------------------------------------------------------
 st.set_page_config(page_title="해온시 AI 맞춤 여행 플래너", page_icon="🧭", layout="wide")
 
@@ -17,6 +17,12 @@ if "selected_accom" not in st.session_state:
     st.session_state.selected_accom = None
 if "unavailable_musts" not in st.session_state:
     st.session_state.unavailable_musts = []
+if "kept_musts" not in st.session_state:
+    st.session_state.kept_musts = []
+if "skipped_must_names" not in st.session_state:
+    st.session_state.skipped_must_names = []
+if "budget_over_musts" not in st.session_state:
+    st.session_state.budget_over_musts = []
 if "override_skip_musts" not in st.session_state:
     st.session_state.override_skip_musts = False
 if "override_start_date" not in st.session_state:
@@ -78,6 +84,15 @@ DATE_META = {
     "2026-12-21": {"label": "12월 21일 (월)", "dow": "월", "stock_col": "stock_1221"},
 }
 
+def time_to_min(t_str):
+    h, m = map(int, t_str.split(":"))
+    return h * 60 + m
+
+def min_to_time(total_m):
+    h = (total_m // 60) % 24
+    m = total_m % 60
+    return f"{h:02d}:{m:02d}"
+
 def is_available_on_date(row, date_str, pax):
     meta = DATE_META[date_str]
     closed = str(row["closed_dates"]) if pd.notna(row["closed_dates"]) else ""
@@ -102,7 +117,6 @@ def get_trip_dates(s_date, e_date):
     return ALL_DATES[s_idx:e_idx + 1]
 
 def find_alternative_dates_for_product(row, pax):
-    """해당 상품이 예약 가능한 다른 날짜 목록 반환"""
     ok_dates = []
     for d in ALL_DATES:
         ok, _ = is_available_on_date(row, d, pax)
@@ -110,21 +124,54 @@ def find_alternative_dates_for_product(row, pax):
             ok_dates.append(d)
     return ok_dates
 
+def get_product_time_window(row, date_str, trip_dates):
+    """상품의 실제 시작~종료 시각(분 단위) 계산 (필수 항목 동적 배치용)"""
+    st = str(row["start_times"]).strip()
+    pid = str(row["product_id"]).strip()
+    dur = int(row["duration_min"]) if pd.notna(row["duration_min"]) and int(row["duration_min"]) > 0 else 90
+    if dur >= 1440:
+        dur = 120  # 48시간 패스류는 1회 핵심 이용시간 2시간으로 배정
+
+    is_first_day = (date_str == trip_dates[0])
+    is_last_day = (date_str == trip_dates[-1])
+    earliest_m = 11 * 60 + 30 if is_first_day else 6 * 60
+    latest_m = 15 * 60 if is_last_day else 23 * 60 + 30
+
+    if st == "상시":
+        open_h, last_entry_h = ALWAYS_OPEN_HOURS.get(pid, (10, 17))
+        cand_starts = [h * 60 for h in range(open_h, last_entry_h + 1)]
+    elif "~" in st:
+        p1, p2 = st.split("~")
+        cand_starts = [time_to_min(p1)]
+    else:
+        cand_starts = [time_to_min(t.strip()) for t in st.split(";")]
+
+    for sm in cand_starts:
+        em = sm + dur
+        if sm >= earliest_m and em <= latest_m:
+            return sm, em
+    # 여행 첫날 11:00 도착/막날 15:00 출발 경계에 걸치면 첫 가용 회차 반환
+    sm = cand_starts[0]
+    return sm, sm + dur
+
 # ---------------------------------------------------------
 # 사이드바
 # ---------------------------------------------------------
 with st.sidebar:
     st.header("🏢 B2B/B2C 솔루션 개요")
     st.info(
-        "**예산 및 동선 설계 원칙:**\n"
-        "- **예산 범위:** 숙소, 투어, 티켓, 식당 예약 금액만 포함\n"
-        "- **필수 항목 예외 처리:** 매진/휴무 시 일정 조정 또는 비포함 선택 지원\n"
-        "- **교통 연계:** 5개 권역 이동시간 및 온천버스 막차(19:00) 반영"
+        "**2-Pass 앵커 스케줄링 적용:**\n"
+        "- **1단계(앵커 고정):** 필수 선택 항목의 실제 시작·소요시간과 예산을 최우선 확정\n"
+        "- **2단계(빈 시간 채우기):** 확정된 필수 일정과 겹치지 않는 시간에만 식사·투어 배정\n"
+        "- **예산 범위:** 숙소, 투어, 티켓, 식당 예약 금액만 포함"
     )
-    if st.button("📌 예시 시나리오 자동 입력 (성인 남성 2명)", use_container_width=True):
+    if st.button("📌 예시 시나리오 자동 입력 (매진+가능 필수항목 혼합)", use_container_width=True):
         st.session_state.is_preset = True
         st.session_state.plan_result = None
         st.session_state.unavailable_musts = []
+        st.session_state.kept_musts = []
+        st.session_state.skipped_must_names = []
+        st.session_state.budget_over_musts = []
         st.session_state.override_skip_musts = False
         st.session_state.override_start_date = None
         st.session_state.override_end_date = None
@@ -136,7 +183,7 @@ preset = st.session_state.is_preset
 # 메인 UI
 # ---------------------------------------------------------
 st.title("🧭 해온시 AI 맞춤형 여행 플래너")
-st.caption("플랫폼 예약 상품(**숙소·투어·티켓·식당**) 예산을 기준으로 지금 바로 예약 가능한 동선을 설계합니다.")
+st.caption("필수 선택 항목의 시간과 예산을 최우선으로 고정한 뒤, 나머지 동선과 일정을 설계합니다.")
 
 tab_ai, tab_area, tab_explore = st.tabs([
     "✨ 1. AI 맞춤 여행 추천",
@@ -241,9 +288,9 @@ with tab_ai:
     tc1, tc2, tc3 = st.columns(3)
     with tc1:
         must_products = df[df["category"].isin(["투어", "티켓"])]["name"].tolist()
-        default_must = ["해온FC vs 항도유나이티드 홈경기 일반석"] if preset else []
+        default_must = ["해온FC vs 항도유나이티드 홈경기 일반석", "홈경기 응원석+머플러 패키지"] if preset else []
         selected_must = st.multiselect(
-            "⭐ 필수 포함 프로그램 (시간 고정 우선 배치)",
+            "⭐ 필수 포함 프로그램 (시간·예산 최우선 고정)",
             options=must_products,
             default=default_must
         )
@@ -265,26 +312,11 @@ with tab_ai:
     generate_btn = st.button("🚀 예약 가능한 AI 맞춤 일정 생성하기", type="primary", use_container_width=True)
 
     # ---------------------------------------------------------
-    # 일정 생성 함수 정의
+    # 2-Pass 앵커 스케줄링 함수 (Pass 1: 필수 항목 고정 -> Pass 2: 빈 슬롯 채우기)
     # ---------------------------------------------------------
     def build_schedule(active_dates, active_stay_dates, active_must_list):
         excluded_reasons = {"재고 부족/매진": 0, "휴무/미운영": 0, "비선호 태그": 0, "예산 초과": 0}
-        
-        candidates = df[df["category"].isin(["투어", "티켓", "맛집"])].copy()
-        avoid_mask = candidates["tag_list"].apply(lambda tags: any(t in avoid_tags for t in tags))
-        excluded_reasons["비선호 태그"] = int(avoid_mask.sum())
-        candidates = candidates[~avoid_mask].copy()
-
-        def calc_base_score(row):
-            score = float(row["rating"]) * 10.0
-            for t in row["tag_list"]:
-                if t in pref_tags:
-                    score += 30.0
-            if row["name"] in active_must_list:
-                score += 250.0
-            return score
-
-        candidates["base_score"] = candidates.apply(calc_base_score, axis=1)
+        budget_over_musts = []
 
         if "최소화" in travel_pref:
             dist_weight = 1.5
@@ -295,40 +327,128 @@ with tab_ai:
 
         nights = len(active_stay_dates)
         accom_cost = int(chosen_accom_dict["price"] * nights) if (chosen_accom_dict and nights > 0) else 0
+        running_cost = accom_cost
 
-        # 날짜별 동적 타임슬롯 구성
-        slots = []
+        anchored_items = []  # (date_str, start_min, end_min, item_dict)
+        used_ids = set()
+
+        # =========================================================
+        # [PASS 1] 유효한 필수 선택 항목을 실제 운영시간·날짜에 최우선 배치
+        # =========================================================
+        for m_name in active_must_list:
+            m_rows = df[df["name"] == m_name]
+            if m_rows.empty:
+                continue
+            m_row = m_rows.iloc[0]
+            item_cost = int(m_row["price"] * pax)
+
+            if running_cost + item_cost > total_budget:
+                excluded_reasons["예산 초과"] += 1
+                budget_over_musts.append(m_name)
+                continue
+
+            # 여행 기간 중 해당 필수 상품이 예약 가능하고 기존 필수 일정과 시간이 안 겹치는 날짜 탐색
+            placed = False
+            for d_str in active_dates:
+                ok, _ = is_available_on_date(m_row, d_str, pax)
+                if not ok:
+                    continue
+                sm, em = get_product_time_window(m_row, d_str, active_dates)
+                
+                # 이미 배치된 다른 필수 항목과 시간 겹침 확인
+                overlap = any(
+                    (ad == d_str) and not (em <= asm or sm >= aem)
+                    for ad, asm, aem, _ in anchored_items
+                )
+                if not overlap:
+                    day_idx = active_dates.index(d_str) + 1
+                    alt_fee = m_row["fee_note"] if pd.notna(m_row["fee_note"]) else "없음"
+                    opt_label = f"[{m_row['category']}] {m_row['name']} | {m_row['area']} (필수 고정) | {item_cost:,}원 (현장별도: {alt_fee})"
+                    
+                    anchored_items.append((d_str, sm, em, {
+                        "date_str": d_str,
+                        "start_min": sm,
+                        "날짜": DATE_META[d_str]["label"],
+                        "시각": f"{min_to_time(sm)} ~ {min_to_time(em)}",
+                        "구분": f"⭐ {day_idx}일차 필수 일정",
+                        "선택상품": opt_label,
+                        "도착지역": m_row["area"],
+                        "금액": item_cost,
+                        "대안목록": [opt_label],
+                        "is_must": True
+                    }))
+                    used_ids.add(m_row["product_id"])
+                    running_cost += item_cost
+                    placed = True
+                    break
+
+        # =========================================================
+        # [PASS 2] 필수 항목이 차지한 시간대를 피해서 나머지 슬롯 채우기
+        # =========================================================
+        candidates = df[df["category"].isin(["투어", "티켓", "맛집"])].copy()
+        avoid_mask = candidates["tag_list"].apply(lambda tags: any(t in avoid_tags for t in tags))
+        excluded_reasons["비선호 태그"] = int(avoid_mask.sum())
+        candidates = candidates[~avoid_mask].copy()
+
+        def calc_base_score(row):
+            score = float(row["rating"]) * 10.0
+            for t in row["tag_list"]:
+                if t in pref_tags:
+                    score += 30.0
+            return score
+
+        candidates["base_score"] = candidates.apply(calc_base_score, axis=1)
+
+        base_slots = []
         for idx_d, d_str in enumerate(active_dates):
             if idx_d == 0:
-                slots.extend([
+                base_slots.extend([
                     (d_str, "12:00", "13:30", "1일차 점심", ["맛집"]),
                     (d_str, "14:00", "16:30", "1일차 오후 액티비티", ["투어", "티켓"]),
                     (d_str, "17:30", "19:00", "1일차 저녁", ["맛집"]),
                     (d_str, "19:30", "21:30", "1일차 야간 체험", ["투어", "티켓", "맛집"]),
                 ])
             elif idx_d == len(active_dates) - 1:
-                slots.extend([
+                base_slots.extend([
                     (d_str, "11:00", "12:30", f"{idx_d+1}일차 체크아웃 후 점심", ["맛집"]),
                     (d_str, "13:00", "14:30", f"{idx_d+1}일차 마무리 투어/티켓", ["투어", "티켓"]),
                 ])
             else:
-                slots.extend([
+                base_slots.extend([
                     (d_str, "10:00", "12:30", f"{idx_d+1}일차 오전 액티비티", ["투어", "티켓"]),
                     (d_str, "13:00", "14:30", f"{idx_d+1}일차 점심", ["맛집"]),
                     (d_str, "15:00", "17:00", f"{idx_d+1}일차 오후 체험", ["투어", "티켓"]),
-                    (d_str, "18:00", "20:00", f"{idx_d+1}일차 메인 이벤트", ["티켓", "투어"]),
+                    (d_str, "18:00", "20:00", f"{idx_d+1}일차 저녁 메인", ["투어", "티켓"]),
                     (d_str, "20:30", "22:30", f"{idx_d+1}일차 뒤풀이/야식", ["맛집"]),
                 ])
 
-        plan_items = []
-        used_ids = set()
-        prev_area = "해온공항" if "해온공항" in start_point else "신도심"
-        running_cost = accom_cost
+        filled_items = []
+        for date_str, s_time, e_time, slot_name, allowed_cats in base_slots:
+            sm = time_to_min(s_time)
+            em = time_to_min(e_time)
 
-        for date_str, s_time, e_time, slot_name, allowed_cats in slots:
+            # Pass 1에서 이미 확정된 필수 일정과 시간이 겹치면 해당 일반 슬롯은 건너뜀 (필수 일정 보호)
+            conflict = any(
+                (ad == date_str) and not (em <= asm or sm >= aem)
+                for ad, asm, aem, _ in anchored_items
+            )
+            if conflict:
+                continue
+
             slot_h = int(s_time.split(":")[0])
-            valid_pool = []
+            # 직전 일정의 지역 추정
+            prior_events = [
+                (asm, aitem["도착지역"]) for ad, asm, _, aitem in anchored_items if ad == date_str and asm < sm
+            ] + [
+                (fitem["start_min"], fitem["도착지역"]) for fitem in filled_items if fitem["date_str"] == date_str and fitem["start_min"] < sm
+            ]
+            if prior_events:
+                prior_events.sort(key=lambda x: x[0])
+                ref_area = prior_events[-1][1]
+            else:
+                ref_area = "해온공항" if (date_str == active_dates[0] and "해온공항" in start_point) else "신도심"
 
+            valid_pool = []
             for _, r in candidates.iterrows():
                 if r["category"] not in allowed_cats:
                     continue
@@ -360,16 +480,14 @@ with tab_ai:
                     time_bonus = 20
                 else:
                     starts = [int(t.split(":")[0]) for t in st.split(";")]
-                    if s_time == "18:00" and 18 in starts:
-                        time_bonus = 180
-                    elif any(abs(sh - slot_h) <= 1 for sh in starts):
+                    if any(abs(sh - slot_h) <= 1 for sh in starts):
                         time_bonus = 50
                     else:
                         continue
 
-                move_min, transit_note = get_travel_info(prev_area, r["area"], slot_h)
+                move_min, transit_note = get_travel_info(ref_area, r["area"], slot_h)
                 bus_penalty = -120 if ("막차" in transit_note) else 0
-                dup_penalty = -500 if pid in used_ids else 0
+                dup_penalty = -800 if pid in used_ids else 0
 
                 total_sc = r["base_score"] + time_bonus - (move_min * dist_weight) + bus_penalty + dup_penalty
                 valid_pool.append((total_sc, move_min, transit_note, r.to_dict()))
@@ -383,8 +501,6 @@ with tab_ai:
                 if running_cost + item_cost <= total_budget:
                     used_ids.add(best_row["product_id"])
                     running_cost += item_cost
-                    origin_area = prev_area
-                    prev_area = best_row["area"]
 
                     alt_options = []
                     for _, m_min, t_note, alt_r in valid_pool[:6]:
@@ -394,68 +510,94 @@ with tab_ai:
                             f"[{alt_r['category']}] {alt_r['name']} | {alt_r['area']} (이동 {m_min}분) | {alt_cost:,}원 (현장별도: {alt_fee})"
                         )
 
-                    plan_items.append({
+                    filled_items.append({
+                        "date_str": date_str,
+                        "start_min": sm,
                         "날짜": DATE_META[date_str]["label"],
                         "시각": f"{s_time} ~ {e_time}",
                         "구분": slot_name,
                         "선택상품": alt_options[0],
-                        "출발지역": origin_area,
                         "도착지역": best_row["area"],
-                        "이동시간": move_min,
-                        "교통수단": transit_note,
                         "금액": item_cost,
                         "대안목록": alt_options,
+                        "is_must": False
                     })
                 else:
                     excluded_reasons["예산 초과"] += 1
 
-        return plan_items, excluded_reasons
+        # Pass 1(필수) + Pass 2(일반) 결합 후 날짜·시작시각 순으로 정렬
+        all_items = [x[3] for x in anchored_items] + filled_items
+        all_items.sort(key=lambda x: (x["date_str"], x["start_min"]))
+
+        # 순차 이동 경로 및 이동시간 최종 계산
+        prev_loc = "해온공항" if "해온공항" in start_point else "신도심"
+        for it in all_items:
+            slot_h = it["start_min"] // 60
+            m_min, t_note = get_travel_info(prev_loc, it["도착지역"], slot_h)
+            it["출발지역"] = prev_loc
+            it["이동시간"] = m_min
+            it["교통수단"] = t_note
+            prev_loc = it["도착지역"]
+
+        return all_items, excluded_reasons, budget_over_musts
 
     # ---------------------------------------------------------
-    # 버튼 클릭 시 필수 선택 항목 사전 검증 및 실행
+    # 버튼 클릭 시 필수 선택 항목 개별 검증 (가능한 것과 불가능한 것 분리)
     # ---------------------------------------------------------
-    if generate_btn or st.session_state.override_skip_musts:
+    if generate_btn:
         unavail_list = []
-        if not st.session_state.override_skip_musts:
-            for m_name in selected_must:
-                m_row = df[df["name"] == m_name].iloc[0]
-                # 선택한 여행 날짜 중 하루라도 예약 가능한지 확인
-                possible_in_trip = [d for d in trip_dates if is_available_on_date(m_row, d, pax)[0]]
-                if not possible_in_trip:
-                    # 불가 사유 수집 및 전체 기간(12/17~21) 중 가능한 대체 날짜 탐색
-                    reasons_per_day = [f"{DATE_META[d]['label']}: {is_available_on_date(m_row, d, pax)[1]}" for d in trip_dates]
-                    alt_dates = find_alternative_dates_for_product(m_row, pax)
-                    unavail_list.append({
-                        "name": m_name,
-                        "product_id": m_row["product_id"],
-                        "reasons": " / ".join(reasons_per_day),
-                        "alt_dates": alt_dates
-                    })
+        avail_list = []
+        for m_name in selected_must:
+            m_row = df[df["name"] == m_name].iloc[0]
+            possible_in_trip = [d for d in trip_dates if is_available_on_date(m_row, d, pax)[0]]
+            if not possible_in_trip:
+                reasons_per_day = [f"{DATE_META[d]['label']}: {is_available_on_date(m_row, d, pax)[1]}" for d in trip_dates]
+                alt_dates = find_alternative_dates_for_product(m_row, pax)
+                unavail_list.append({
+                    "name": m_name,
+                    "product_id": m_row["product_id"],
+                    "reasons": " / ".join(reasons_per_day),
+                    "alt_dates": alt_dates
+                })
+            else:
+                avail_list.append(m_name)
 
-        if unavail_list and not st.session_state.override_skip_musts:
-            # 필수 선택 항목이 불가능할 때 경고 및 사용자 선택 대기
+        if unavail_list:
             st.session_state.unavailable_musts = unavail_list
+            st.session_state.kept_musts = avail_list
+            st.session_state.skipped_must_names = []
+            st.session_state.budget_over_musts = []
             st.session_state.plan_result = None
         else:
-            # 정상 실행 또는 '비포함하고 진행' 선택 시
-            valid_musts = [m for m in selected_must if m not in [u["name"] for u in st.session_state.unavailable_musts]]
-            items, stats = build_schedule(trip_dates, stay_dates, valid_musts)
+            items, stats, b_over = build_schedule(trip_dates, stay_dates, avail_list)
             st.session_state.plan_result = items
             st.session_state.plan_stats = stats
             st.session_state.selected_accom = chosen_accom_dict
             st.session_state.unavailable_musts = []
-            st.session_state.override_skip_musts = False
+            st.session_state.kept_musts = avail_list
+            st.session_state.skipped_must_names = []
+            st.session_state.budget_over_musts = b_over
+
+    elif st.session_state.override_skip_musts:
+        kept = st.session_state.kept_musts
+        items, stats, b_over = build_schedule(trip_dates, stay_dates, kept)
+        st.session_state.plan_result = items
+        st.session_state.plan_stats = stats
+        st.session_state.selected_accom = chosen_accom_dict
+        st.session_state.unavailable_musts = []
+        st.session_state.budget_over_musts = b_over
+        st.session_state.override_skip_musts = False
 
     # ---------------------------------------------------------
-    # 필수 선택 항목 불가능 경고창 & 분기 선택 버튼 UI
+    # 필수 선택 항목 부분 불가능 경고창 & 분기 선택 버튼 UI
     # ---------------------------------------------------------
     if st.session_state.unavailable_musts:
         st.divider()
-        st.error("🚨 **필수 선택 프로그램 중 현재 여행 일정에서 예약할 수 없는 항목이 있습니다.**")
+        st.error("🚨 **선택하신 필수 프로그램 중 현재 여행 일정에서 예약할 수 없는 항목이 있습니다.**")
         
         suggested_new_dates = None
         for u in st.session_state.unavailable_musts:
-            st.markdown(f"- **불가 상품:** `{u['name']}` ({u['product_id']})")
+            st.markdown(f"- ❌ **예약 불가 항목:** `{u['name']}` ({u['product_id']})")
             st.markdown(f"  - **불가 사유:** {u['reasons']}")
             if u["alt_dates"]:
                 alt_labels = [DATE_META[d]["label"] for d in u["alt_dates"]]
@@ -463,6 +605,10 @@ with tab_ai:
                 suggested_new_dates = u["alt_dates"]
             else:
                 st.markdown("  - **이용 가능 날짜:** 전체 기간(12/17~12/21) 중 잔여 재고가 모두 소진되었습니다.")
+
+        if st.session_state.kept_musts:
+            kept_str = ", ".join([f"`{k}`" for k in st.session_state.kept_musts])
+            st.info(f"✅ **예약 가능하여 유지되는 필수 항목:** {kept_str}")
 
         col_opt1, col_opt2 = st.columns(2)
         with col_opt1:
@@ -472,7 +618,7 @@ with tab_ai:
                 new_s = ALL_DATES[max(0, target_idx - 1)]
                 new_e = ALL_DATES[min(len(ALL_DATES) - 1, max(0, target_idx - 1) + 2)]
                 if st.button(
-                    f"📅 이용 가능한 일정({DATE_META[new_s]['label']} ~ {DATE_META[new_e]['label']})으로 자동 조정하기",
+                    f"📅 불가 항목이 가능한 일정({DATE_META[new_s]['label']} ~ {DATE_META[new_e]['label']})으로 조정하기",
                     type="primary",
                     use_container_width=True
                 ):
@@ -488,10 +634,14 @@ with tab_ai:
                 )
 
         with col_opt2:
-            if st.button(
-                "⏭️ 해당 항목 비포함(제외)하고 현재 일정대로 진행하기",
-                use_container_width=True
-            ):
+            unavail_names = [u["name"] for u in st.session_state.unavailable_musts]
+            btn_label = (
+                f"⏭️ 불가한 {len(unavail_names)}개만 제외하고 나머지 필수 항목 유지하여 진행"
+                if st.session_state.kept_musts
+                else f"⏭️ 불가한 {len(unavail_names)}개 항목 비포함하고 현재 일정대로 진행"
+            )
+            if st.button(btn_label, type="primary" if not suggested_new_dates else "secondary", use_container_width=True):
+                st.session_state.skipped_must_names = unavail_names
                 st.session_state.override_skip_musts = True
                 st.rerun()
 
@@ -501,6 +651,18 @@ with tab_ai:
     if st.session_state.plan_result is not None:
         st.divider()
         st.subheader("Step 4. AI 맞춤형 여행 계획표 & 실시간 수정")
+
+        if st.session_state.skipped_must_names:
+            skipped_txt = ", ".join([f"`{n}`" for n in st.session_state.skipped_must_names])
+            kept_txt = ", ".join([f"`{n}`" for n in st.session_state.kept_musts]) if st.session_state.kept_musts else "없음"
+            st.warning(
+                f"ℹ️ **필수 항목 부분 반영 안내:** 예약 불가한 {skipped_txt}만 제외되었으며, "
+                f"예약 가능한 필수 항목({kept_txt})은 실제 운영 시간에 맞춰 최우선 고정되었습니다."
+            )
+
+        if st.session_state.budget_over_musts:
+            b_txt = ", ".join([f"`{n}`" for n in st.session_state.budget_over_musts])
+            st.error(f"⚠️ 설정하신 예약 총 예산({total_budget:,}원)을 초과하여 필수 항목 중 {b_txt}은 포함되지 못했습니다. 예산을 늘려 다시 생성해 주세요.")
 
         ex = st.session_state.plan_stats
         st.success(
@@ -523,7 +685,7 @@ with tab_ai:
             )
 
         plan_list = st.session_state.plan_result
-        st.markdown("#### 🔄 일정별 세부 계획 (드롭다운 변경 시 예약 예산과 이동시간이 즉시 재계산됩니다)")
+        st.markdown("#### 🔄 일정별 세부 계획 (⭐ 표시된 항목은 필수 선택 고정 일정입니다)")
 
         updated_rows = []
         cat_totals = {"투어": 0, "티켓": 0, "맛집": 0}
@@ -535,19 +697,22 @@ with tab_ai:
         prev_loc = "해온공항" if "해온공항" in start_point else "신도심"
 
         for i, item in enumerate(plan_list):
-            col_t, col_s, col_sel, col_move, col_cost = st.columns([1.3, 1.4, 3.4, 1.4, 1.0])
+            col_t, col_s, col_sel, col_move, col_cost = st.columns([1.3, 1.5, 3.3, 1.4, 1.0])
             with col_t:
                 st.write(f"**{item['날짜']}**")
                 st.caption(item["시각"])
             with col_s:
-                st.write(item["구분"])
+                if item.get("is_must"):
+                    st.markdown(f"**{item['구분']}**")
+                else:
+                    st.write(item["구분"])
             with col_sel:
                 new_choice = st.selectbox(
                     f"slot_select_{i}",
                     options=item["대안목록"],
                     index=0,
                     label_visibility="collapsed",
-                    key=f"widget_slot_{i}"
+                    key=f"widget_slot_{i}_{item['date_str']}_{item['start_min']}"
                 )
                 parts = [p.strip() for p in new_choice.split("|")]
                 cat_match = re.match(r"\[(.*?)\]\s*(.*)", parts[0])
@@ -562,7 +727,7 @@ with tab_ai:
                 if extra_part != "없음":
                     extra_notes.append(f"{parsed_name}: {extra_part}")
 
-                slot_h = int(item["시각"].split(":")[0])
+                slot_h = item["start_min"] // 60
                 recalc_mins, recalc_note = get_travel_info(prev_loc, parsed_area, slot_h)
 
             with col_move:
